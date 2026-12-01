@@ -1,6 +1,6 @@
 [package]
 name = "rs-dtsconsumer"
-version = "1.5.0"
+version = "1.5.1"
 edition = "2021"
 description = "Rust re-implementation of qn-dtsconsumer (Aliyun DTS -> Redis queue / HTTP)"
 
@@ -18,6 +18,10 @@ redis = { version = "0.27", default-features = false }
 ureq = "2"
 rdkafka = { version = "0.37", default-features = false, features = ["libz-static"] }
 rdkafka-sys = { version = "4", default-features = false }
+
+[features]
+# test-only: DTS_CONSUMER_TEST_RECONNECT_AFTER=N forces one reconnect after N records
+test-hooks = []
 
 [dev-dependencies]
 encoding_rs = "0.8"

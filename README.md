@@ -1,7 +1,7 @@
 # rs-dtsconsumer
 
 [qn-dtsconsumer](https://github.com/zhi-guan/qn-dtsconsumer)（Java）的 Rust 重写版：消费阿里云 DTS（Kafka 协议 + Avro）里的 MySQL 变更，
-按 `focus_tables` / `focus_bus_ids` 过滤后推送到 Redis 队列（`send_queue`）或 HTTP 接口（`send_url`），每 50 条记录把消费位点写入 Redis。
+按 `focus_tables` / `focus_bus_ids` 过滤后推送到 Redis 队列（`send_queue`）或 HTTP 接口（`send_url`），并把消费位点写入 Redis。
 
 **配置文件、推送数据格式、Redis 位点格式、日志格式都和 Java 版保持一致**，可直接替换。
 
@@ -57,6 +57,8 @@ cargo run --release --example produce_fixtures -- 127.0.0.1:19092 dts_topic 5
 JAVA_JAR=... EXPECTED=<推送条数> MODE=queue xcheck/e2e.sh   # 或 MODE=http
 ```
 
+推送内容与 Java 版逐条比较；位点方面，Java 版停在 50 的整数倍处，Rust 版停在最后一条记录（见"已知差异"）。
+
 1. **差分测试**（`run.sh`）：把同一批输入分别交给 Rust 实现和原 jar 中的代码（`AvroDeserializer` → `MysqlRecordPrinter` → `DTSConsumer` 的过滤逻辑，
    以及 `FieldValue.toString`、`Double.toString`），逐行比较输出。最近一次结果（OpenJDK 11）：
    * 60,000 条记录结果全部一致（覆盖所有列类型、各种字符集、控制字符/emoji、HashMap 哈希冲突与扩容、DDL/空镜像/非法类型等会让 Java 退出的异常输入）
@@ -67,11 +69,11 @@ JAVA_JAR=... EXPECTED=<推送条数> MODE=queue xcheck/e2e.sh   # 或 MODE=http
 
    | 模式 | 指标 | Java（原 jar，OpenJDK 11 默认参数） | Rust |
    | --- | --- | --- | --- |
-   | Redis 队列 | 推送数据 / 位点 | 93,585 条 | **完全一致** |
+   | Redis 队列 | 推送数据 | 93,585 条 | **完全一致** |
    | | 峰值内存 RSS | 201.5 MB | **27.7 MB** |
    | | 处理全部记录耗用 CPU | 10.1 s | **2.1 s** |
    | | 吞吐 | 10,360 条/s | 10,939 条/s（两者都受限于逐条同步 RPUSH） |
-   | HTTP | 推送数据 / Content-Type / 位点 | 93,585 条 | **完全一致** |
+   | HTTP | 推送数据 / Content-Type | 93,585 条 | **完全一致** |
    | | 峰值内存 RSS | 235.8 MB | **27.6 MB** |
    | | 耗用 CPU | 29.9 s | **4.1 s** |
    | 空闲时 | CPU 占用 | 0.8%–1.1% | **≈0%** |
@@ -83,18 +85,22 @@ JAVA_JAR=... EXPECTED=<推送条数> MODE=queue xcheck/e2e.sh   # 或 MODE=http
 | 行为 | 说明 |
 | --- | --- |
 | 起始位点 | 先读 Redis `save_point_key`，为空则用 `initial_checkpoint_name`；按时间戳 seek（`offsetsForTimes`） |
-| 位点保存 | 每处理 50 条记录（含不关心的表）`SET save_point_key "<sourceTimestamp>@<recordID>@<topic>-0"` |
+| 位点保存 | 每处理 50 条记录（含不关心的表）`SET save_point_key "<sourceTimestamp>@<recordID>@<topic>-0"`；另外在正常停止、空闲 5s、重连前、出错退出前写入最后处理的记录（见"已知差异"） |
 | 过滤 | 跳过 ≤48 字节的心跳消息；DDL 不推送；`focus_tables`、`focus_bus_ids` 规则同 Java（包括 `String.split` 的细节） |
 | 配置文件 | 按 `java.util.Properties` 规则解析，**以 ISO-8859-1 读取**（与 Java 相同：配置里写中文表名不会匹配） |
 | 推送失败 | Redis/HTTP 任一失败、HTTP 非 200、返回体 `errorcode != 0` 等，记录日志后 `exit(-1)`，交给守护进程重启 |
 | 数据异常 | 原 Java 会抛异常的输入（未知列类型、不支持的字符集、类型不匹配……），同样记录日志后 `exit(-1)` |
-| Kafka 异常 | 与 Java 版相同：最多重试 150 次，每次间隔 10s，重连后从**初始位点**重新 seek |
+| Kafka 异常 | 最多重试 150 次，每次间隔 10s（同 Java 版）；重连后从**最后处理的记录**的时间戳 seek（Java 版回到启动位点） |
 | `redis_port` | 与 Java 版相同：不生效，固定 6379 |
 | 日志 | 与 log4j 配置相同的格式；`log_path` 按天滚动为 `<log_path>_yyyy-MM-dd.log` |
 | 退出 | SIGINT 正常退出（exit 0） |
 
 ### 已知差异
 
+* **减少重复推送（有意的改进）**：Java 版重连时回到**启动时的位点**（运行多久就重推多久的数据），位点也只在每 50 条时保存。
+  Rust 版重连时从最后处理的记录继续，并在正常停止、空闲 5s、重连前、出错退出前额外保存位点，重启/重连后只重复位点那一秒内的记录。
+  出错退出时保存的是失败那条**之前**的位置，失败的记录重启后会重新推送，不会丢数据。位点格式不变，可以随时切回 Java 版。
+  `xcheck/reliability.sh` 在真实 Kafka + Redis 上验证这些行为。
 * **BLOB / GEOMETRY 列**：Java 版输出的是 `recordprocessor.FieldValue@<identityHashCode>`（对象哈希，本身就是随机值）。Rust 版输出同样格式的随机十六进制值。
 * **线程模型**：Java 版是"拉取线程 + 512 长度队列 + 处理线程"，处理卡住超过 10s 会主动退出。Rust 版为单线程处理（librdkafka 在后台预取），没有这个 10s 看门狗；
   HTTP（10s）和 Redis（2s）超时与 Java 客户端默认值相同，失败仍然退出。

@@ -116,7 +116,11 @@ if [ "$MODE" = http ]; then
   cmp -s "$OUT/http_java.headers" "$OUT/http_rust.headers" && echo "OK: Content-Type identical ($(cat "$OUT/http_rust.headers"))" \
     || { echo "MISMATCH: headers"; cat "$OUT"/http_*.headers; exit 1; }
 fi
+# Java writes a save point every 50 records only; Rust also writes one on shutdown, so its
+# final save point is the last record (same format). Both must parse the same way.
+last=$(grep ' \[\] ' xcheck/rust_out.txt | grep -v ' ERR$' | tail -1)
+last_ts=$((1700000000 + 10#${last:0:5})); last_id=$(echo "$last" | awk '{print $4}')
 sj=$(redis-cli get sp_java); sr=$(redis-cli get sp_rust)
-sj=${sj%@*}; sr=${sr%@*} # topic-partition suffix is identical by construction
-echo "save points: java=$(redis-cli get sp_java) rust=$(redis-cli get sp_rust)"
-[ "$sj" = "$sr" ] && echo "OK: save points identical" || { echo "MISMATCH: save points"; exit 1; }
+echo "save points: java=$sj (every 50) rust=$sr (last record: $last_ts@$last_id)"
+[ "$sr" = "$last_ts@$last_id@$TOPIC-0" ] && [[ "$sj" =~ ^[0-9]+@-?[0-9]+@$TOPIC-0$ ]] && [ "${sj%%@*}" -le "$last_ts" ] \
+  && echo "OK: save points" || { echo "MISMATCH: save points"; exit 1; }

@@ -270,12 +270,22 @@ Content-Type: application/json; charset=utf-8
 
 ### 6.1 位点如何保存
 
-每处理 50 条记录（包括被过滤掉的），程序会写一次 Redis：
+位点记录的是**最后一条处理完的记录**（已推送成功，或被过滤跳过），格式与 Java 版相同：
 
 ```text
 SET <save_point_key> "<recordTimestamp>@<record_ID>@<topic>-0"
 例：1748241090@214401038@cn_shenzhen_vpc_xxxxxxxx_version2-0
 ```
+
+写入时机：
+
+* 每处理 50 条记录（包括被过滤掉的），与 Java 版相同；
+* 正常停止时（`systemctl stop` / Ctrl+C）；
+* 连续 5 秒没有新数据、且有未保存的进度时；
+* DTS 连接出错、重连之前；
+* 推送失败或遇到无法处理的数据、程序退出之前。此时写入的是**失败那条之前**的位置，重启后会从失败的那条重新推送。
+
+后四项是 Rust 版新增的。由于格式没有变化，切回 Java 版时可以直接沿用这个位点。日志中会出现 `save point <位点>`。
 
 ### 6.2 启动时从哪里开始消费
 
@@ -288,8 +298,13 @@ Redis 中有 save_point_key  →  从位点中的时间戳开始
 
 ### 6.3 重复数据
 
-由于位点每 50 条才保存一次，并且只精确到秒，**每次重启都会重新推送一部分已推送过的数据**：上次保存位点之后的记录（最多 49 条），加上位点那一秒内的所有记录。
-网络错误重连时，程序会回到**本次启动时的起始位点**重新消费（与 Java 版相同），重复的数据可能更多。
+位点只精确到秒，所以重启或重连后，**位点那一秒内的记录会再推送一次**（包括位点那条记录本身）：
+
+* 正常停止后再启动、程序推送失败退出后被重启：重复的只有这一秒内的记录；
+* DTS 连接出错（包括主备切换）后重连：从**最后处理的记录**的时间戳继续，同样只重复这一秒内的记录；
+* 进程被 `kill -9`、机器断电等无法保存位点的情况：最多会重复上次保存之后的 49 条记录。
+
+Java 版的行为不同：位点只在每 50 条时保存；重连时会回到**本次启动时的起始位点**，进程运行时间越长，重复的数据越多。
 
 所以下游必须能**处理重复数据**，例如按 `record_ID` 去重，或者让写入是幂等的。程序不会丢数据：推送失败时位点不会越过失败的记录。
 
@@ -326,6 +341,8 @@ redis-cli -h <redis_host> -a <redis_auth> DEL dts_checkpoint_member
 | `RecordGenerator:first start, checkpoint ...` | 已连上 DTS，开始消费 |
 | `EtlRecordProcessor: haven't receive records from generator for  5s` | 5 秒内没有新数据（正常，业务空闲时会持续出现） |
 | `RecordGenerator: error meet cause ..., recover time [n]` | DTS 连接出错，10 秒后重连（最多 150 次，超过后退出） |
+| `RecordGenerator:reconnect, checkpoint ...` | 已重连，从最后处理的记录继续 |
+| `save point <位点>` | 停止、空闲、重连或出错退出前写入的位点（每 50 条的定期写入不打印） |
 | `Cluster changed from ... to ...` | DTS 发生主备切换，自动重连 |
 | `EtlRecordProcessor: process record failed ...` | 遇到无法处理的数据，程序退出 |
 

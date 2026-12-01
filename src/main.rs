@@ -2,7 +2,9 @@
 //!
 //! Consumes Aliyun DTS (Kafka protocol, Avro payload), converts MySQL row changes to the
 //! same JSON the Java version produced and pushes them to a Redis list (`send_queue`) or
-//! an HTTP endpoint (`send_url`). Every 50 records a save point is written to Redis.
+//! an HTTP endpoint (`send_url`). Every 50 records a save point is written to Redis; it is
+//! also written on shutdown, after 5s idle, before a reconnect and before an error exit
+//! (same format), and a reconnect resumes from the last processed record.
 
 mod avro;
 mod charset;
@@ -110,11 +112,43 @@ fn required(p: &Props, key: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("java.lang.NullPointerException: missing config `{key}`"))
 }
 
+/// The last record that was fully handled (pushed, or skipped by the filters).
+#[derive(Debug, Clone, PartialEq)]
+struct Progress {
+    source_timestamp: i64,
+    record_id: i64,
+    /// `<topic>-<partition>`
+    tp: String,
+}
+
+/// Same string the Java version writes: `<sourceTimestamp>@<recordID>@<topic>-<partition>`.
+fn save_point_string(p: &Progress) -> String {
+    format!("{}@{}@{}", p.source_timestamp, p.record_id, p.tp)
+}
+
+/// Where a reconnect starts: the last handled record (seeking by its timestamp, which stays
+/// valid across a DTS cluster switch), or the startup checkpoint if nothing was handled yet.
+fn resume_checkpoint(initial: &Checkpoint, last: Option<&Progress>) -> Checkpoint {
+    match last {
+        Some(p) => Checkpoint {
+            topic_partition: Some(p.tp.clone()),
+            timestamp: p.source_timestamp,
+            offset: p.record_id,
+        },
+        None => initial.clone(),
+    }
+}
+
 struct App {
     s: Settings,
     redis: Redis,
     http: Http,
+    /// records handled since the last save point write
     save_point_counter: u32,
+    last: Option<Progress>,
+    /// test-only: force one reconnect after this many records (`DTS_CONSUMER_TEST_RECONNECT_AFTER`)
+    #[cfg(feature = "test-hooks")]
+    reconnect_after: Option<u64>,
 }
 
 enum SessionEnd {
@@ -134,33 +168,62 @@ impl App {
                 Some(queue) => {
                     if let Err(e) = self.redis.rpush(queue, &data) {
                         error!(target: "dts_consumer::DTSConsumer", "{e:#}");
-                        std::process::exit(-1);
+                        self.exit_failed();
                     }
                 }
                 None => match self.http.send(self.s.send_url.as_deref(), &data, &table) {
                     Ok(()) => {}
                     Err(HttpError::Io(e)) => {
                         error!(target: "dts_consumer::DTSConsumer", "{e:#}");
-                        std::process::exit(-1);
+                        self.exit_failed();
                     }
                     Err(HttpError::Business(e)) => {
                         error!(target: "dts_consumer::DTSConsumer", "业务执行异常，主动退出");
                         error!(target: "dts_consumer::DTSConsumer", "{e:#}");
-                        std::process::exit(-1);
+                        self.exit_failed();
                     }
                 },
             }
         }
+        // Only now is the record done: a save point never points past an unpushed record.
+        let progress = Progress {
+            source_timestamp: rec.source_timestamp,
+            record_id: out.record_id,
+            tp: format!("{topic}-{partition}"),
+        };
         self.save_point_counter += 1;
         if self.save_point_counter == SAVE_POINT_EVERY {
-            let save_point = format!(
-                "{}@{}@{}-{}",
-                rec.source_timestamp, out.record_id, topic, partition
-            );
-            self.redis.set(&self.s.save_point_key, &save_point)?;
+            self.redis
+                .set(&self.s.save_point_key, &save_point_string(&progress))?;
             self.save_point_counter = 0;
         }
+        self.last = Some(progress);
         Ok(())
+    }
+
+    /// Writes the last handled record as save point if it has not been written yet.
+    /// Best effort: a failure is only logged (the periodic save points still apply).
+    fn flush_save_point(&mut self) {
+        let Some(p) = self.last.as_ref().filter(|_| self.save_point_counter != 0) else {
+            return;
+        };
+        let sp = save_point_string(p);
+        match self.redis.set(&self.s.save_point_key, &sp) {
+            Ok(()) => {
+                info!(target: "dts_consumer::DTSConsumer", "save point {sp}");
+                self.save_point_counter = 0;
+            }
+            Err(e) => {
+                warn!(target: "dts_consumer::DTSConsumer", "save point {sp} not written: {e:#}")
+            }
+        }
+    }
+
+    /// `exit(-1)` like the Java version, after saving the position of the last record that
+    /// was handled successfully (the failed record itself is processed again after restart).
+    fn exit_failed(&mut self) -> ! {
+        self.flush_save_point();
+        std::process::exit(-1);
     }
 
     fn create_consumer(&self) -> Result<BaseConsumer> {
@@ -241,15 +304,26 @@ impl App {
                             error!(target: "dts_consumer::EtlRecordProcessor",
                                 "EtlRecordProcessor: process record failed, raw consumer record [topic={}, partition={}, offset={}], cause {e:#}",
                                 m.topic(), m.partition(), m.offset());
-                            std::process::exit(-1);
+                            self.exit_failed();
                         }
                         idle_log_at = Instant::now() + Duration::from_secs(5);
+                        #[cfg(feature = "test-hooks")]
+                        if let Some(n) = self.reconnect_after.as_mut() {
+                            *n -= 1;
+                            if *n == 0 {
+                                self.reconnect_after = None;
+                                return SessionEnd::Recoverable(anyhow!(
+                                    "test hook: forced reconnect"
+                                ));
+                            }
+                        }
                         continue;
                     }
                 }
             }
             if Instant::now() >= idle_log_at {
                 info!(target: "dts_consumer::EtlRecordProcessor", "EtlRecordProcessor: haven't receive records from generator for  5s");
+                self.flush_save_point();
                 idle_log_at += Duration::from_secs(5);
             }
         }
@@ -349,13 +423,23 @@ fn run(props: Props) -> Result<()> {
         redis,
         http: Http::new(),
         save_point_counter: 0,
+        last: None,
+        #[cfg(feature = "test-hooks")]
+        reconnect_after: std::env::var("DTS_CONSUMER_TEST_RECONNECT_AFTER")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n: &u64| n > 0),
     };
     let mut have_try_time = 0u32;
     let mut message = "first start";
     loop {
+        // Java re-seeks to the startup checkpoint here, re-pushing everything consumed since
+        // the process started; resume from the last handled record instead.
+        let checkpoint = resume_checkpoint(&checkpoint, app.last.as_ref());
         match app.session(&checkpoint, message, &stop) {
             SessionEnd::Shutdown => break,
             SessionEnd::Recoverable(e) => {
+                app.flush_save_point();
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
@@ -364,14 +448,18 @@ fn run(props: Props) -> Result<()> {
                 if can_retry {
                     warn!(target: "dts_consumer::RecordGenerator", "RecordGenerator: error meet cause {e:#}, recover time [{have_try_time}]");
                     interruptible_sleep(Duration::from_millis(TRY_BACK_TIME_MS), &stop);
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
                     message = "reconnect";
                 } else {
                     error!(target: "dts_consumer::RecordGenerator", "RecordGenerator: unrecoverable error  {e:#}, have try time [{have_try_time}]");
-                    std::process::exit(-1);
+                    app.exit_failed();
                 }
             }
         }
     }
+    app.flush_save_point();
     info!(target: "dts_consumer::Boot", "StreamBoot: shutting down...");
     Ok(())
 }
@@ -420,5 +508,27 @@ mod tests {
         );
         assert!(parse_checkpoint("abc").is_err());
         assert!(parse_checkpoint("1@2@topic").is_err());
+    }
+
+    #[test]
+    fn save_points_and_resume() {
+        let p = Progress {
+            source_timestamp: 1748241090,
+            record_id: 214401038,
+            tp: "cn_shenzhen_topic-0".into(),
+        };
+        let sp = save_point_string(&p);
+        assert_eq!(sp, "1748241090@214401038@cn_shenzhen_topic-0");
+        let c = parse_checkpoint(&sp).unwrap();
+        assert_eq!(c.topic_partition.as_deref(), Some("cn_shenzhen_topic-0"));
+
+        let initial = parse_checkpoint("1623817800").unwrap();
+        let r = resume_checkpoint(&initial, None);
+        assert_eq!(
+            (r.timestamp, r.offset, r.topic_partition),
+            (1623817800, -1, None)
+        );
+        let r = resume_checkpoint(&initial, Some(&p));
+        assert_eq!(r.to_string(), c.to_string());
     }
 }
