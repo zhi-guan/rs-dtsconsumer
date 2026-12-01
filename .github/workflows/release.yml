@@ -23,7 +23,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends build-essential cmake curl ca-certificates git pkg-config python3 perl
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -64,7 +64,7 @@ jobs:
           test "$code" = 255
           grep -q '缺少配置文件' out.txt
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: dts-consumer-debian13-${{ env.ARCH }}
           path: dist/*
