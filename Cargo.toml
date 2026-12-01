@@ -3,7 +3,6 @@ name = "rs-dtsconsumer"
 version = "1.5.0"
 edition = "2021"
 description = "Rust re-implementation of qn-dtsconsumer (Aliyun DTS -> Redis queue / HTTP)"
-license = "MIT"
 
 [[bin]]
 name = "dts-consumer"
@@ -22,6 +21,25 @@ rdkafka-sys = { version = "4", default-features = false }
 
 [dev-dependencies]
 encoding_rs = "0.8"
+
+# `cargo deb` – Debian 13 (trixie) package, built in CI (.github/workflows/release.yml)
+[package.metadata.deb]
+name = "dts-consumer"
+maintainer = "zhi-guan"
+copyright = "zhi-guan"
+section = "net"
+priority = "optional"
+depends = "$auto"
+extended-description = """\
+Consumes Aliyun DTS MySQL change records (Kafka protocol, Avro) and pushes them to a \
+Redis list or an HTTP endpoint. Drop-in replacement for the Java qn-dtsconsumer."""
+assets = [
+  ["target/release/dts-consumer", "usr/bin/", "755"],
+  ["packaging/dts-consumer@.service", "usr/lib/systemd/system/", "644"],
+  ["conf/example.config", "etc/dts-consumer/example.config.sample", "644"],
+  ["README.md", "usr/share/doc/dts-consumer/", "644"],
+  ["docs/USAGE.md", "usr/share/doc/dts-consumer/", "644"],
+]
 
 [profile.release]
 opt-level = 3

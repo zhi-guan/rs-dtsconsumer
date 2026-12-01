@@ -5,22 +5,24 @@
 
 **配置文件、推送数据格式、Redis 位点格式、日志格式都和 Java 版保持一致**，可直接替换。
 
-## 启动
+## 使用
+
+**完整使用文档：[docs/USAGE.md](docs/USAGE.md)**（安装、配置项、Redis 队列 / HTTP 两种推送模式、数据格式、位点与重启、日志、从 Java 版迁移）。
 
 ```shell
-dts-consumer xxx.config
+sudo apt install ./dts-consumer_<版本>_debian13_amd64.deb     # 从 GitHub Releases 下载
+sudo cp /etc/dts-consumer/example.config.sample /etc/dts-consumer/member.config
+sudo systemctl enable --now dts-consumer@member
 ```
 
-配置文件与 Java 版完全相同（按 `java.util.Properties` 规则解析），见 [conf/example.config](conf/example.config)。
+或直接运行：`dts-consumer xxx.config`。配置文件与 Java 版完全相同，见 [conf/example.config](conf/example.config)。
 
-## 构建
+## 构建与发布
 
-```shell
-cargo build --release              # 产物 target/release/dts-consumer，librdkafka 静态链接
-docker build -t rs-dtsconsumer .   # 或在容器里构建 Linux 版本
-```
-
-需要 Rust 1.80+、C 编译器、make（用于编译内置的 librdkafka）。release 产物约 4 MB，无其他运行时依赖。
+* **发布**：推送 `v<Cargo.toml 中的版本号>` 标签后，GitHub Actions（`.github/workflows/release.yml`）在 `debian:trixie` 容器中测试、构建，
+  并发布 Debian 13 amd64 的 `.deb`、`tar.gz` 和 `SHA256SUMS` 到 GitHub Releases。
+* **本地构建**：`cargo build --release`（需要 Rust 1.80+、C 编译器、make、cmake，用于编译内置的 librdkafka）；
+  `cargo deb` 生成 deb 包。release 产物约 4.5 MB，无其他运行时依赖。
 
 ## 和 Java 版的一致性
 

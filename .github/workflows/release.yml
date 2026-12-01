@@ -1,0 +1,85 @@
+# Builds the Debian 13 (trixie) release inside a debian:trixie container, so the binary is
+# linked against Debian 13's glibc. Pushing a tag `v<Cargo version>` publishes a GitHub
+# Release; running it manually only produces workflow artifacts.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  debian13:
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    env:
+      ARCH: amd64
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential cmake curl ca-certificates git pkg-config python3 perl
+
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        run: |
+          VERSION=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $VERSION"; exit 1
+          fi
+          mkdir -p dist
+          cargo deb --no-build -o "dist/dts-consumer_${VERSION}_debian13_${ARCH}.deb"
+          N="dts-consumer-${VERSION}-debian13-${ARCH}"
+          mkdir -p "$N"
+          cp target/release/dts-consumer README.md docs/USAGE.md conf/example.config packaging/dts-consumer@.service "$N/"
+          tar czf "dist/$N.tar.gz" "$N"
+          (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Smoke test the .deb on Debian 13
+        run: |
+          apt-get install -y ./dist/*.deb
+          dpkg -s dts-consumer | grep -E '^(Version|Depends|Architecture):'
+          ldd /usr/bin/dts-consumer
+          test -f /usr/lib/systemd/system/dts-consumer@.service
+          test -f /etc/dts-consumer/example.config.sample
+          code=0; dts-consumer > out.txt || code=$?
+          cat out.txt
+          test "$code" = 255
+          grep -q '缺少配置文件' out.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dts-consumer-debian13-${{ env.ARCH }}
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: dts-consumer ${{ env.VERSION }} (Debian 13)
+          files: dist/*
+          body: |
+            Debian 13 (trixie) amd64 构建。
+
+            * `dts-consumer_${{ env.VERSION }}_debian13_amd64.deb`：`sudo apt install ./dts-consumer_${{ env.VERSION }}_debian13_amd64.deb`，包含 systemd 服务模板 `dts-consumer@.service`
+            * `dts-consumer-${{ env.VERSION }}-debian13-amd64.tar.gz`：单文件程序 + 文档 + 配置示例
+            * `SHA256SUMS`：校验和
+
+            使用说明见 [docs/USAGE.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/USAGE.md)。

@@ -1,0 +1,25 @@
+# One instance per config file:  /etc/dts-consumer/<name>.config
+#   systemctl enable --now dts-consumer@<name>
+[Unit]
+Description=Aliyun DTS consumer (%i)
+Documentation=file:///usr/share/doc/dts-consumer/USAGE.md
+After=network-online.target redis-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/dts-consumer /etc/dts-consumer/%i.config
+# The consumer exits with code 255 on any push/Redis/data error (same as the Java
+# version) and relies on the supervisor to restart it from the saved checkpoint.
+Restart=always
+RestartSec=5
+# SIGINT is the graceful-shutdown signal (same as the Java version).
+KillSignal=SIGINT
+TimeoutStopSec=15
+# Runs as root by default, like typical `java -jar` deployments. To use a dedicated user,
+# create it and make sure it can write the configured log_path, then uncomment:
+#User=dts
+#Group=dts
+
+[Install]
+WantedBy=multi-user.target
