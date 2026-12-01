@@ -1,0 +1,31 @@
+[package]
+name = "rs-dtsconsumer"
+version = "1.5.0"
+edition = "2021"
+description = "Rust re-implementation of qn-dtsconsumer (Aliyun DTS -> Redis queue / HTTP)"
+license = "MIT"
+
+[[bin]]
+name = "dts-consumer"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+log = { version = "0.4", features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde_json = "1"
+ctrlc = "3"
+redis = { version = "0.27", default-features = false }
+ureq = "2"
+rdkafka = { version = "0.37", default-features = false, features = ["libz-static"] }
+rdkafka-sys = { version = "4", default-features = false }
+
+[dev-dependencies]
+encoding_rs = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,8 @@
+/target
+/xcheck/fixtures
+/xcheck/*_out.txt
+/xcheck/diff.txt
+*.log
+/xcheck/*_in.txt
+/xcheck/*_charsets.txt
+/xcheck/*_doubles.txt

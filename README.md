@@ -1,0 +1,120 @@
+# rs-dtsconsumer
+
+[qn-dtsconsumer](https://github.com/zhi-guan/qn-dtsconsumer)（Java）的 Rust 重写版：消费阿里云 DTS（Kafka 协议 + Avro）里的 MySQL 变更，
+按 `focus_tables` / `focus_bus_ids` 过滤后推送到 Redis 队列（`send_queue`）或 HTTP 接口（`send_url`），每 50 条记录把消费位点写入 Redis。
+
+**配置文件、推送数据格式、Redis 位点格式、日志格式都和 Java 版保持一致**，可直接替换。
+
+## 启动
+
+```shell
+dts-consumer xxx.config
+```
+
+配置文件与 Java 版完全相同（按 `java.util.Properties` 规则解析），见 [conf/example.config](conf/example.config)。
+
+## 构建
+
+```shell
+cargo build --release              # 产物 target/release/dts-consumer，librdkafka 静态链接
+docker build -t rs-dtsconsumer .   # 或在容器里构建 Linux 版本
+```
+
+需要 Rust 1.80+、C 编译器、make（用于编译内置的 librdkafka）。release 产物约 4 MB，无其他运行时依赖。
+
+## 和 Java 版的一致性
+
+### 推送内容（逐字节一致）
+
+Java 版用 fastjson 的 `JSONObject`（底层 `HashMap`）拼 JSON，输出的 key 顺序是 HashMap 的迭代顺序。本项目在 `src/fastjson.rs`
+中模拟了 Java `String.hashCode`、HashMap 桶分布与扩容，以及 fastjson 的转义规则和"值为 null 不输出"的行为，因此推送数据和 Java 版**逐字节相同**，
+例如 README 中原有的样例：
+
+```text
+{"optType":"UPDATE","record_ID":214401038,"fields":"{\"terminal_type\":{\"BF\":\"1\",\"AF\":\"1\"},...}","recordTimestamp":1748241090,"table":"rb_user_setting"}
+```
+
+字段值转换（`MysqlFieldConverter` / `FieldValue.toString`）逐一移植，其中依赖 JDK 内部实现的两处也做到了与 JDK 完全一致：
+
+* **`Double.toString`**（FLOAT/DOUBLE 列）：移植了 JDK 8–18 的 `FloatingDecimal` 算法（`src/jdouble.rs`）。该算法并不总是输出最短表示
+  （如 `1.0E23` 输出为 `9.999999999999999E22`、FLOAT 值 `-174.13528442382812`），通用格式化库约 1% 的值会与 Java 不同。
+* **字符集解码**（CHAR/VARCHAR 列）：UTF-8/UTF-16/UTF-32/ASCII/ISO-8859-1 按 JDK 解码器的规则实现（包括非法字节被替换成几个 `�`）；
+  其余字符集（GBK、GB2312、GB18030、Big5、Shift_JIS、EUC-KR、EUC-JP、各 Windows/ISO/IBM 代码页…）使用**从 JDK 导出的解码表**
+  `src/charsets.bin`（由 `xcheck/GenCharsets.java` 生成）。MySQL 字符集名的解析也与 Java 相同，例如 `latin1` 在 Java 中是 ISO-8859-1
+  （不是 windows-1252），`cp932` 在 Java 中解析为 `x-IBM942C`。
+
+### 验证
+
+`xcheck/` 下是与**原 jar** 的对照测试，需要 JDK（8–18）和原 jar：
+
+```shell
+# 1) 差分测试：随机生成的 DTS 记录 + 穷举的字符集/浮点数
+JAVA_JAR=/path/to/DTS_Consumer-1.5-SNAPSHOT-jar-with-dependencies.jar xcheck/run.sh 30000
+# 2) 端到端：真实 Kafka(SASL/PLAIN) + Redis，原 jar 与 Rust 版各消费一遍同一个 topic
+cargo run --release --example produce_fixtures -- 127.0.0.1:19092 dts_topic 5
+JAVA_JAR=... EXPECTED=<推送条数> MODE=queue xcheck/e2e.sh   # 或 MODE=http
+```
+
+1. **差分测试**（`run.sh`）：把同一批输入分别交给 Rust 实现和原 jar 中的代码（`AvroDeserializer` → `MysqlRecordPrinter` → `DTSConsumer` 的过滤逻辑，
+   以及 `FieldValue.toString`、`Double.toString`），逐行比较输出。最近一次结果（OpenJDK 11）：
+   * 60,000 条记录结果全部一致（覆盖所有列类型、各种字符集、控制字符/emoji、HashMap 哈希冲突与扩容、DDL/空镜像/非法类型等会让 Java 退出的异常输入）
+   * 2,089,392 次字符集解码全部一致（37 个 MySQL 字符集名及别名 × 全部 1/2 字节输入 + 随机含非法字节的字符串）
+   * 1,000,000 个 `Double.toString` 全部一致
+2. **端到端**（`e2e.sh`）：本地 Kafka 3.9（SASL_PLAINTEXT/PLAIN，与 DTS 相同的 `用户名-sid` 登录方式）中写入 114,410 条 DTS 记录 + 心跳消息，
+   原 jar 与 Rust 版分别消费，比较推送出的全部数据和 Redis 位点：
+
+   | 模式 | 指标 | Java（原 jar，OpenJDK 11 默认参数） | Rust |
+   | --- | --- | --- | --- |
+   | Redis 队列 | 推送数据 / 位点 | 93,585 条 | **完全一致** |
+   | | 峰值内存 RSS | 201.5 MB | **27.7 MB** |
+   | | 处理全部记录耗用 CPU | 10.1 s | **2.1 s** |
+   | | 吞吐 | 10,360 条/s | 10,939 条/s（两者都受限于逐条同步 RPUSH） |
+   | HTTP | 推送数据 / Content-Type / 位点 | 93,585 条 | **完全一致** |
+   | | 峰值内存 RSS | 235.8 MB | **27.6 MB** |
+   | | 耗用 CPU | 29.9 s | **4.1 s** |
+   | 空闲时 | CPU 占用 | 0.8%–1.1% | **≈0%** |
+
+   注：HTTP 模式的接收端是本地 Python 测试服务，吞吐数字（Java 489 条/s，Rust 4,426 条/s）不代表线上接口的表现。
+
+### 运行行为
+
+| 行为 | 说明 |
+| --- | --- |
+| 起始位点 | 先读 Redis `save_point_key`，为空则用 `initial_checkpoint_name`；按时间戳 seek（`offsetsForTimes`） |
+| 位点保存 | 每处理 50 条记录（含不关心的表）`SET save_point_key "<sourceTimestamp>@<recordID>@<topic>-0"` |
+| 过滤 | 跳过 ≤48 字节的心跳消息；DDL 不推送；`focus_tables`、`focus_bus_ids` 规则同 Java（包括 `String.split` 的细节） |
+| 配置文件 | 按 `java.util.Properties` 规则解析，**以 ISO-8859-1 读取**（与 Java 相同：配置里写中文表名不会匹配） |
+| 推送失败 | Redis/HTTP 任一失败、HTTP 非 200、返回体 `errorcode != 0` 等，记录日志后 `exit(-1)`，交给守护进程重启 |
+| 数据异常 | 原 Java 会抛异常的输入（未知列类型、不支持的字符集、类型不匹配……），同样记录日志后 `exit(-1)` |
+| Kafka 异常 | 与 Java 版相同：最多重试 150 次，每次间隔 10s，重连后从**初始位点**重新 seek |
+| `redis_port` | 与 Java 版相同：不生效，固定 6379 |
+| 日志 | 与 log4j 配置相同的格式；`log_path` 按天滚动为 `<log_path>_yyyy-MM-dd.log` |
+| 退出 | SIGINT 正常退出（exit 0） |
+
+### 已知差异
+
+* **BLOB / GEOMETRY 列**：Java 版输出的是 `recordprocessor.FieldValue@<identityHashCode>`（对象哈希，本身就是随机值）。Rust 版输出同样格式的随机十六进制值。
+* **线程模型**：Java 版是"拉取线程 + 512 长度队列 + 处理线程"，处理卡住超过 10s 会主动退出。Rust 版为单线程处理（librdkafka 在后台预取），没有这个 10s 看门狗；
+  HTTP（10s）和 Redis（2s）超时与 Java 客户端默认值相同，失败仍然退出。
+* **重试耗尽**：Java 版重试 150 次后只是停止拉取、进程挂起；Rust 版直接 `exit(-1)`。
+* **集群切换检测**：Java 版由 Kafka 客户端在元数据更新时回调；Rust 版每 30s 检查一次 cluster id，变化后同样重连。
+* **UTF-32 列中的代理区码点**：Java 会得到孤立代理字符，Rust 字符串无法表示，替换为 `�`（MySQL 不允许存这样的数据）。
+* **Kafka 客户端日志**：来自 librdkafka，内容与 Java Kafka 客户端不同。
+* **JDK 版本**：解码表和差分测试基于 OpenJDK 11。若线上是 JDK 8，可用 JDK 8 重新运行 `xcheck/GenCharsets.java` 和 `xcheck/run.sh` 确认（两者的
+  `Double.toString` 算法相同）。
+* **新增**：配置中 `kafka.` 开头的项会原样传给 librdkafka，用于兼容性调优（Java 版虽有此逻辑但实际未生效）。
+
+## 代码结构
+
+| 文件 | 对应 Java |
+| --- | --- |
+| `src/main.rs` | `DTSConsumer`、`Boot`、`RecordGenerator`、`ConsumerWrap` |
+| `src/record.rs` | `MysqlRecordPrinter`、`DTSConsumer.buildRecordListener` 的过滤逻辑、`Util.uncompressionObjectName` |
+| `src/convert.rs` | `MysqlFieldConverter`、`FieldValue` |
+| `src/charset.rs` | `new String(bytes, charset)`、`JDKEncodingMapper`（数据来自 `src/charsets.bin`） |
+| `src/jdouble.rs` | `Double.toString`（JDK 8–18 `FloatingDecimal`） |
+| `src/avro.rs` | `com.alibaba.dts.formats.avro.*`（按 `schema/Record.avsc` 手写的零拷贝解码器） |
+| `src/fastjson.rs` | fastjson `JSONObject.toJSONString()` + `java.util.HashMap` 顺序 |
+| `src/config.rs` | `java.util.Properties.load` |
+| `src/sink.rs` | Jedis、OkHttp、`send_data` / `send_data_queue` |
+| `src/logger.rs` | `log4j.properties` |
