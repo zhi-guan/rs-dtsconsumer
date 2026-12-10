@@ -149,32 +149,51 @@ pub struct Outcome {
     pub send: Option<(String, String)>,
     /// `recordID` used for the save point (`-1` when absent).
     pub record_id: i64,
+    /// for debug logging: table name, column values (`{col: {BF, AF}}`) and why the record
+    /// was not sent (`None` when it is sent)
+    pub table: Option<String>,
+    pub fields: Option<JObj>,
+    pub skipped: Option<&'static str>,
 }
 
 pub fn process(record: &Record, filter: &Filter) -> Result<Outcome> {
     let printed = record_to_json(record)?;
     let record_id = printed.record_id.unwrap_or(-1);
     let mut send = None;
-    if let Some(table) = printed.table {
+    let mut fields = printed.fields;
+    let skipped = if let Some(table) = printed.table.as_deref() {
         let Some(focus) = filter.focus_tables.as_deref() else {
             bail!("java.lang.NullPointerException: focus_tables is not configured");
         };
-        if java_split(focus, ',').contains(&table.as_str()) {
-            let fields = printed.fields.unwrap_or_default();
+        if java_split(focus, ',').contains(&table) {
+            let fields = fields.get_or_insert_with(JObj::new);
             let keep =
-                filter.focus_bus_ids.is_empty() || bus_id_matches(&fields, &filter.focus_bus_ids);
+                filter.focus_bus_ids.is_empty() || bus_id_matches(fields, &filter.focus_bus_ids);
             if keep {
                 let mut info = JObj::new();
                 info.put("record_ID", JVal::Long(record_id));
                 info.put("recordTimestamp", JVal::Long(record.source_timestamp));
-                info.put("table", JVal::Str(table.clone()));
+                info.put("table", JVal::Str(table.to_owned()));
                 info.put("fields", JVal::Str(fields.to_json_string()));
                 info.put("optType", JVal::Str(record.operation_name().to_owned()));
-                send = Some((table, info.to_json_string()));
+                send = Some((table.to_owned(), info.to_json_string()));
+                None
+            } else {
+                Some("bus_id not in focus_bus_ids")
             }
+        } else {
+            Some("table not in focus_tables")
         }
-    }
-    Ok(Outcome { send, record_id })
+    } else {
+        Some("not a row change (BEGIN/COMMIT/DDL/HEARTBEAT ...)")
+    };
+    Ok(Outcome {
+        send,
+        record_id,
+        table: printed.table,
+        fields,
+        skipped,
+    })
 }
 
 /// `DTSConsumer#filter_bus_id`: keep only when `fields.bus_id.AF` is in the list.

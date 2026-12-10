@@ -1,10 +1,12 @@
 //! Redis (Jedis-equivalent) and HTTP (OkHttp-equivalent) I/O.
 
 use anyhow::{anyhow, Context, Result};
-use log::error;
-use std::time::Duration;
+use log::{debug, error};
+use std::time::{Duration, Instant};
 
 const T: &str = "dts_consumer::DTSConsumer";
+/// debug lines (not `T`: DEBUG of `T` is shown on stdout even at the default level)
+const D: &str = "dts_consumer::Sink";
 
 pub struct Redis {
     con: redis::Connection,
@@ -41,12 +43,12 @@ impl Redis {
         Ok(())
     }
 
-    pub fn rpush(&mut self, key: &str, val: &str) -> Result<()> {
-        redis::cmd("RPUSH")
+    /// Returns the list length after the push.
+    pub fn rpush(&mut self, key: &str, val: &str) -> Result<i64> {
+        Ok(redis::cmd("RPUSH")
             .arg(key)
             .arg(val)
-            .query::<i64>(&mut self.con)?;
-        Ok(())
+            .query::<i64>(&mut self.con)?)
     }
 }
 
@@ -80,13 +82,18 @@ impl Http {
             .agent
             .post(url)
             .set("Content-Type", "application/json; charset=utf-8");
-        let (code, body) = match req.send_string(data) {
+        debug!(target: D, "POST {url} 推送表:{table} 数据:{data}");
+        let started = Instant::now();
+        let result = req.send_string(data);
+        let ms = started.elapsed().as_millis();
+        let (code, body) = match result {
             Ok(r) => (
                 r.status(),
                 r.into_string().map_err(|e| HttpError::Io(e.into()))?,
             ),
             Err(ureq::Error::Status(code, r)) => (code, r.into_string().unwrap_or_default()),
             Err(ureq::Error::Transport(t)) => {
+                debug!(target: D, "POST {url} failed after {ms}ms: {t}");
                 return Err(match t.kind() {
                     ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme => {
                         HttpError::Business(anyhow!("{t}"))
@@ -95,6 +102,7 @@ impl Http {
                 })
             }
         };
+        debug!(target: D, "POST {url} -> HTTP {code} in {ms}ms, 返回:{body}");
         if code != 200 {
             error!(target: T, "推送表:{table}");
             error!(target: T, "发送数据:{data}");

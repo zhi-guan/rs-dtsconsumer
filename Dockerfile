@@ -6,6 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends cmake build-ess
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY vendor ./vendor
 RUN cargo build --release
 
 FROM debian:trixie-slim

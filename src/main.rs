@@ -38,6 +38,8 @@ const TRY_TIME: u32 = 150;
 const TRY_BACK_TIME_MS: u64 = 10_000;
 const POLL_TIMEOUT_MS: u64 = 500;
 const CLUSTER_CHECK_EVERY: Duration = Duration::from_secs(30);
+/// offsetsForTimes timeout (Java: one 60s call)
+const SEEK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// `common.Checkpoint`
 #[derive(Debug, Clone)]
@@ -159,16 +161,37 @@ enum SessionEnd {
 
 impl App {
     /// The `mysqlRecordPrinter` RecordListener.
-    fn on_record(&mut self, payload: &[u8], topic: &str, partition: i32) -> Result<()> {
+    fn on_record(&mut self, payload: &[u8], topic: &str, partition: i32, offset: i64) -> Result<()> {
         let rec = avro::decode(payload).context("AvroDeserializer: deserialize record failed")?;
-        debug!(target: "dts_consumer::EtlRecordProcessor", "EtlRecordProcessor: meet [{}] record type", rec.operation_name());
+        // Java logs this at DEBUG; here it is TRACE so `log_level=debug` gets one line per record
+        log::trace!(target: "dts_consumer::EtlRecordProcessor", "EtlRecordProcessor: meet [{}] record type", rec.operation_name());
         let out = record::process(&rec, &self.s.filter)?;
+        // DTS sends a HEARTBEAT record every few ms: only shown at trace
+        let level = match rec.operation_name() {
+            "HEARTBEAT" => log::Level::Trace,
+            _ => log::Level::Debug,
+        };
+        if log::log_enabled!(target: "dts_consumer::EtlRecordProcessor", level) {
+            log::log!(target: "dts_consumer::EtlRecordProcessor", level,
+                "kafka offset {offset}: record [id={}, op={}, object={}, table={}, sourceTimestamp={}] -> {}, fields {}",
+                rec.id,
+                rec.operation_name(),
+                rec.object_name.as_deref().unwrap_or("null"),
+                out.table.as_deref().unwrap_or("null"),
+                rec.source_timestamp,
+                out.skipped.map_or("send".into(), |r| format!("skip: {r}")),
+                out.fields.as_ref().map_or("null".into(), |f| f.to_json_string()));
+        }
         if let Some((table, data)) = out.send {
             match self.s.send_queue.as_deref().filter(|q| !q.is_empty()) {
                 Some(queue) => {
-                    if let Err(e) = self.redis.rpush(queue, &data) {
-                        error!(target: "dts_consumer::DTSConsumer", "{e:#}");
-                        self.exit_failed();
+                    debug!(target: "dts_consumer::Sink", "RPUSH {queue} 推送表:{table} 数据:{data}");
+                    match self.redis.rpush(queue, &data) {
+                        Ok(len) => debug!(target: "dts_consumer::Sink", "RPUSH {queue} ok, list length {len}"),
+                        Err(e) => {
+                            error!(target: "dts_consumer::DTSConsumer", "{e:#}");
+                            self.exit_failed();
+                        }
                     }
                 }
                 None => match self.http.send(self.s.send_url.as_deref(), &data, &table) {
@@ -193,8 +216,9 @@ impl App {
         };
         self.save_point_counter += 1;
         if self.save_point_counter == SAVE_POINT_EVERY {
-            self.redis
-                .set(&self.s.save_point_key, &save_point_string(&progress))?;
+            let sp = save_point_string(&progress);
+            self.redis.set(&self.s.save_point_key, &sp)?;
+            debug!(target: "dts_consumer::SavePoint", "save point {sp} (every {SAVE_POINT_EVERY} records)");
             self.save_point_counter = 0;
         }
         self.last = Some(progress);
@@ -249,12 +273,12 @@ impl App {
     /// One `RecordGenerator` connection lifetime: create consumer, seek by timestamp, poll.
     fn session(&mut self, checkpoint: &Checkpoint, message: &str, stop: &AtomicBool) -> SessionEnd {
         let consumer = match self.create_consumer() {
-            Ok(c) => c,
+            Ok(c) => Arc::new(c),
             Err(e) => return SessionEnd::Recoverable(e),
         };
         let tp_name = format!("{}-0", self.s.topic);
         info!(target: "dts_consumer::ConsumerWrap", "RecordGenerator:  assigned for {tp_name} with checkpoint {checkpoint}");
-        let offset = match seek_by_timestamp(&consumer, &self.s.topic, checkpoint.timestamp) {
+        let offset = match seek_by_timestamp(&consumer, &self.s.topic, checkpoint.timestamp, stop) {
             Ok(o) => o,
             Err(e) => return SessionEnd::Recoverable(e),
         };
@@ -299,8 +323,13 @@ impl App {
                 }
                 Some(Ok(m)) => {
                     // dStore pushes <=48-byte mock records to move offsets forward; ignore them.
+                    if m.payload().is_none_or(|p| p.len() <= 48) {
+                        log::trace!(target: "dts_consumer::RecordGenerator",
+                            "kafka offset {}: {}-byte mock record, ignored",
+                            m.offset(), m.payload().map_or(0, |p| p.len()));
+                    }
                     if let Some(p) = m.payload().filter(|p| p.len() > 48) {
-                        if let Err(e) = self.on_record(p, m.topic(), m.partition()) {
+                        if let Err(e) = self.on_record(p, m.topic(), m.partition(), m.offset()) {
                             error!(target: "dts_consumer::EtlRecordProcessor",
                                 "EtlRecordProcessor: process record failed, raw consumer record [topic={}, partition={}, offset={}], cause {e:#}",
                                 m.topic(), m.partition(), m.offset());
@@ -332,10 +361,38 @@ impl App {
 }
 
 /// `consumer.offsetsForTimes` + `seek`.
-fn seek_by_timestamp(consumer: &BaseConsumer, topic: &str, ts: i64) -> Result<i64> {
+///
+/// The blocking `offsets_for_times` (one `SEEK_TIMEOUT` call, as in Java; its timeout is
+/// also the request timeout, so it must not be split into short calls on a slow link) runs
+/// on a helper thread. Meanwhile this thread serves librdkafka's log queue, which is only
+/// drained by polling, so connection problems are logged as they happen, and honours
+/// Ctrl+C. On shutdown the helper is left behind; the process exits right after.
+fn seek_by_timestamp(
+    consumer: &Arc<BaseConsumer>,
+    topic: &str,
+    ts: i64,
+    stop: &AtomicBool,
+) -> Result<i64> {
     let mut tpl = TopicPartitionList::new();
     tpl.add_partition_offset(topic, 0, Offset::Offset(ts))?;
-    let res = consumer.offsets_for_times(tpl, Duration::from_secs(60))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let c = consumer.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(c.offsets_for_times(tpl, SEEK_TIMEOUT));
+    });
+    let res = loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(r) => break r?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(e) => bail!("offsets_for_times thread: {e}"),
+        }
+        if stop.load(Ordering::Relaxed) {
+            bail!("seek interrupted by shutdown");
+        }
+        // nothing is assigned yet, so this only serves the log queue
+        let _ = consumer.poll(Duration::ZERO);
+    };
+    let _ = consumer.poll(Duration::ZERO);
     match res.find_partition(topic, 0).map(|e| e.offset()) {
         Some(Offset::Offset(o)) if o >= 0 => Ok(o),
         _ => bail!(
@@ -484,7 +541,14 @@ fn main() {
         eprintln!("DTSConsumer: failed cause log_path is not configured");
         std::process::exit(-1);
     };
-    logger::init(log_path);
+    let level = match logger::parse_level(props.get("log_level")) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("DTSConsumer: failed cause {e}");
+            std::process::exit(-1);
+        }
+    };
+    logger::init(log_path, level);
     if let Err(e) = run(props) {
         error!(target: "dts_consumer::DTSConsumer", "DTSConsumer: failed cause {e:#}");
         std::process::exit(-1);

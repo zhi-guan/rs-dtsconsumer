@@ -108,9 +108,13 @@ JAVA_JAR=... EXPECTED=<推送条数> MODE=queue xcheck/e2e.sh   # 或 MODE=http
 * **集群切换检测**：Java 版由 Kafka 客户端在元数据更新时回调；Rust 版每 30s 检查一次 cluster id，变化后同样重连。
 * **UTF-32 列中的代理区码点**：Java 会得到孤立代理字符，Rust 字符串无法表示，替换为 `�`（MySQL 不允许存这样的数据）。
 * **Kafka 客户端日志**：来自 librdkafka，内容与 Java Kafka 客户端不同。
+* **librdkafka 补丁**：阿里云 DTS 在 ApiVersion 中虚报支持 Metadata v0–v63，实际收到新版本请求（librdkafka 2.16 发 v13）会直接断开，
+  表现为 `Disconnected ... in state UP` 后 `AllBrokersDown`。`vendor/rdkafka-sys` 是把 Metadata 版本上限改为 v5（Kafka 1.0）的 librdkafka，
+  详见 `vendor/README.md`。`cargo run --release --example probe -- <配置文件>` 可打印 librdkafka 全部调试日志并测试一次按时间戳定位。
 * **JDK 版本**：解码表和差分测试基于 OpenJDK 11。若线上是 JDK 8，可用 JDK 8 重新运行 `xcheck/GenCharsets.java` 和 `xcheck/run.sh` 确认（两者的
   `Double.toString` 算法相同）。
 * **新增**：配置中 `kafka.` 开头的项会原样传给 librdkafka，用于兼容性调优（Java 版虽有此逻辑但实际未生效）。
+* **新增**：`log_level` 配置日志级别（默认 `info`，与 Java 版相同）；`debug` 记录每条取出的记录和每次推送的请求、返回，见 `docs/USAGE.md` 第 7 节。
 
 ## 代码结构
 

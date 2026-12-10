@@ -82,6 +82,7 @@ dts-consumer /path/to/xxx.config
 | `send_queue` | 二选一 | Redis 队列名。**非空即使用队列模式**，此时 `send_url` 不生效 |
 | `send_url` | 二选一 | HTTP 推送地址，`send_queue` 为空时使用 |
 | `log_path` | 是 | 日志文件路径，见第 7 节 |
+| `log_level` | 否 | 仅 Rust 版：`error` / `warn` / `info`（默认）/ `debug` / `trace`，见第 7 节 |
 | `kafka.*` | 否 | 仅 Rust 版：以 `kafka.` 开头的项去掉前缀后原样传给 librdkafka，一般不需要 |
 
 **书写注意事项**（与 Java 版行为相同）：
@@ -326,12 +327,32 @@ redis-cli -h <redis_host> -a <redis_auth> DEL dts_checkpoint_member
 
 ## 7. 日志
 
-* 文件日志写入 `log_path`，记录 INFO 及以上级别，格式与 Java 版相同：
+* 文件日志写入 `log_path`，默认记录 INFO 及以上级别（可用 `log_level` 调整，见下），格式与 Java 版相同：
   `2025-05-26 14:31:30  [ main:1234 ] - [ INFO ]  消息`
 * 每天第一次写日志时，前一天的文件重命名为 `<log_path>_yyyy-MM-dd.log`。**旧日志不会自动删除**，可以配置定时清理：
   `find /var/log/dts-consumer -name '*.log_*.log' -mtime +30 -delete`
 * 同样的内容也会输出到标准输出（systemd 下可以用 `journalctl -u dts-consumer@<实例>` 查看）。
 * 日志目录不存在时会自动创建。
+
+**日志级别 `log_level`**（仅 Rust 版，文件和标准输出同时生效，修改后需重启）：
+
+| 值 | 内容 |
+| --- | --- |
+| `error` / `warn` | 只记录错误 / 警告及以上 |
+| `info`（默认） | 与 Java 版相同 |
+| `debug` | 另外记录：每条从 DTS 取出的记录（Kafka offset、记录 ID、操作类型、库表名、各列变更前后值）及处理结果（推送，或跳过及原因）；每次推送的请求（URL / 队列名、推送数据）和结果（HTTP 状态码、响应体、耗时；队列模式为 RPUSH 后的队列长度）；每 50 条的定期位点；librdkafka 的调试输出 |
+| `trace` | 再加上 DTS 每隔几毫秒发送的 HEARTBEAT 记录、HTTP / Redis 客户端库自身的日志，量很大 |
+
+`debug` 用于排查问题，数据量大时日志增长很快（每条记录一行，推送的记录再加两行），排查完请改回 `info`。
+排查 DTS 连接问题时可以再加上 `kafka.debug=broker,protocol,security`，librdkafka 的连接细节会以 DEBUG 级别输出（需 `log_level=debug`）。
+
+示例（`log_level=debug`）：
+```
+DEBUG kafka offset 67886: record [id=67886, op=UPDATE, object=db.rb_card_user, table=rb_card_user, sourceTimestamp=1796897624] -> send, fields {"id":{"BF":"1","AF":"1"},...} (dts_consumer::EtlRecordProcessor)
+DEBUG POST http://xxx/dts 推送表:rb_card_user 数据:{"optType":"UPDATE","record_ID":67886,...} (dts_consumer::Sink)
+DEBUG POST http://xxx/dts -> HTTP 200 in 35ms, 返回:{"errorcode":0,"errormsg":"ok"} (dts_consumer::Sink)
+DEBUG kafka offset 67890: record [id=67890, op=INSERT, object=db.rb_sign_log, table=rb_sign_log, ...] -> skip: table not in focus_tables, fields {...} (dts_consumer::EtlRecordProcessor)
+```
 
 常见日志：
 
@@ -386,6 +407,8 @@ redis-cli -h <redis_host> -a <redis_auth> DEL dts_checkpoint_member
 **启动后马上退出**：查看日志或 `journalctl` 中的 `DTSConsumer: failed cause …`，常见原因是配置项缺失、Redis 连不上（注意固定为 6379 端口）或 Redis 密码错误。
 
 **连接 DTS 失败、不断出现 `error meet cause`**：检查 `broker_url`、账号密码、`sid_name`，以及服务器到 DTS 地址的网络（VPC 地址需要在同一 VPC 内）。
+若日志是 `Disconnected: connection closed by peer ... (after N ms in state UP)`，说明网络和账号都没问题（已通过认证），而是 DTS 不接受客户端的协议版本：
+请确认使用的是 1.5.2 及以上版本（内置针对 DTS 的 librdkafka 补丁）。
 
 **表有变更但没有推送**：检查 `focus_tables` 是否与表名完全一致（区分大小写、不能有多余空格），以及是否配置了 `focus_bus_ids`。
 

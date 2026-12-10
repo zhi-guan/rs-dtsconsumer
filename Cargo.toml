@@ -1,6 +1,6 @@
 [package]
 name = "rs-dtsconsumer"
-version = "1.5.1"
+version = "1.5.2"
 edition = "2021"
 description = "Rust re-implementation of qn-dtsconsumer (Aliyun DTS -> Redis queue / HTTP)"
 
@@ -51,3 +51,8 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# librdkafka with Metadata requests capped at v5: Aliyun DTS advertises Metadata 0..63 but
+# disconnects on v13 (what stock librdkafka 2.16 sends). See vendor/README.md.
+[patch.crates-io]
+rdkafka-sys = { path = "vendor/rdkafka-sys" }
